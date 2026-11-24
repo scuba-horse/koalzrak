@@ -4,6 +4,8 @@ import windowStateKeeper from 'electron-window-state'
 import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, powerMonitor, shell } from 'electron'
 import { addProfileItem, getAppConfig, patchControledMihomoConfig } from './config'
 import { quitWithoutCore, startCore, stopCore } from './core/manager'
+import { setMihomoConnectionsWanted } from './core/mihomoApi'
+import { debounce } from './utils/debounce'
 import { reportCoreError } from './core/status'
 import { triggerSysProxy } from './sys/sysproxy'
 import icon from '../../resources/icon.png?asset'
@@ -13,14 +15,16 @@ import { init } from './utils/init'
 import path, { join } from 'path'
 import { initShortcut } from './resolve/shortcut'
 import { execSync, spawn } from 'child_process'
-import { createElevateTaskSync } from './sys/misc'
+import { createElevateTaskSync, syncTaskLauncherSync } from './sys/misc'
 import { initProfileUpdater } from './core/profileUpdater'
 import { existsSync, writeFileSync } from 'fs'
-import { exePath, taskDir } from './utils/dirs'
+import { appendFile } from 'fs/promises'
+import { exePath, logPath, taskDir } from './utils/dirs'
 import { showFloatingWindow } from './resolve/floatingWindow'
 import { getAppConfigSync } from './config/app'
 import { declineElevation, ELEVATION_DECLINED_ARG } from './utils/elevation'
 import { t } from './utils/i18n'
+import { decodeHeaderText } from './utils/headers'
 
 
 let quitTimeout: NodeJS.Timeout | null = null
@@ -42,6 +46,11 @@ export function showError(title: string, message: string): void {
     dialog.showErrorBox(title, message)
   }
 }
+// A reloaded window looks like the app loading again, so the log is the only trace of why
+function logWindowEvent(message: string): void {
+  appendFile(logPath(), `[Window]: ${new Date().toISOString()} ${message}\n`).catch(() => {})
+}
+
 let pendingDeepLink: string | null = null
 let isCreatingWindow = false
 let windowShown = false
@@ -82,6 +91,16 @@ const syncConfig = getAppConfigSync()
 // Set when the previous instance relaunched us after the user dismissed the UAC prompt:
 // the refusal is not in the config yet, so honour it from the command line for this run.
 const elevationDeclinedByArg = process.argv.includes(ELEVATION_DECLINED_ARG)
+
+// The logon task runs the launcher in every permission mode, not only when the elevation task
+// is set up below
+if (process.platform === 'win32' && !is.dev) {
+  try {
+    syncTaskLauncherSync()
+  } catch {
+    // The launcher that started us may not have exited yet; the next start copies it
+  }
+}
 
 if (
   process.platform === 'win32' &&
@@ -209,8 +228,16 @@ function showWindow(): number {
   return 500
 }
 
+// A quit asked for again while the dialog is still open waits for the same answer, instead of
+// adding one more listener per attempt
+let quitConfirmPending: Promise<boolean> | null = null
+
 function showQuitConfirmDialog(): Promise<boolean> {
-  return new Promise((resolve) => {
+  if (quitConfirmPending) {
+    showWindow()
+    return quitConfirmPending
+  }
+  quitConfirmPending = new Promise<boolean>((resolve) => {
     if (!mainWindow) {
       resolve(true)
       return
@@ -219,13 +246,14 @@ function showQuitConfirmDialog(): Promise<boolean> {
     const delay = showWindow()
     setTimeout(() => {
       mainWindow?.webContents.send('show-quit-confirm')
-      const handleQuitConfirm = (_event: Electron.IpcMainEvent, confirmed: boolean): void => {
-        ipcMain.off('quit-confirm-result', handleQuitConfirm)
+      ipcMain.once('quit-confirm-result', (_event: Electron.IpcMainEvent, confirmed: boolean) => {
         resolve(confirmed)
-      }
-      ipcMain.once('quit-confirm-result', handleQuitConfirm)
+      })
     }, delay)
+  }).finally(() => {
+    quitConfirmPending = null
   })
+  return quitConfirmPending
 }
 
 app.on('window-all-closed', () => {
@@ -434,12 +462,7 @@ async function showProfileInstallConfirm(url: string, name?: string | null): Pro
       })
 
       if (response.headers['profile-title']) {
-        const titleValue = response.headers['profile-title']
-        if (titleValue.startsWith('base64:')) {
-          extractedName = Buffer.from(titleValue.slice(7), 'base64').toString('utf-8')
-        } else {
-          extractedName = titleValue
-        }
+        extractedName = decodeHeaderText(response.headers['profile-title'])
       } else {
         if (response.headers['content-disposition']) {
           extractedName = parseFilename(response.headers['content-disposition'])
@@ -548,6 +571,7 @@ export async function createWindow(appConfig?: AppConfig): Promise<void> {
 
     mainWindow.webContents.on('render-process-gone', (_event, details) => {
       if (details.reason === 'clean-exit') return
+      logWindowEvent(`renderer gone (${details.reason}, exit code ${details.exitCode}), reloading`)
       if (!mainWindow || mainWindow.isDestroyed()) return
       try {
         mainWindow.webContents.reload()
@@ -557,6 +581,7 @@ export async function createWindow(appConfig?: AppConfig): Promise<void> {
     })
 
     mainWindow.webContents.on('unresponsive', () => {
+      logWindowEvent('renderer unresponsive, crashing and reloading it')
       if (!mainWindow || mainWindow.isDestroyed()) return
       try {
         mainWindow.webContents.forcefullyCrashRenderer()
@@ -594,8 +619,14 @@ export async function createWindow(appConfig?: AppConfig): Promise<void> {
       }
     })
 
+    // saveState writes the file synchronously, and move fires continuously while dragging
+    const saveWindowState = debounce((): void => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindowState.saveState(mainWindow)
+    }, 500)
+
     mainWindow.on('close', async (event) => {
       event.preventDefault()
+      saveWindowState.flush()
       mainWindow?.hide()
       if (windowShown) {
         await scheduleLightweightMode()
@@ -604,20 +635,18 @@ export async function createWindow(appConfig?: AppConfig): Promise<void> {
 
     mainWindow.on('closed', () => {
       mainWindow = null
+      // A destroyed page never gets to unsubscribe, and a new window starts on the home page
+      setMihomoConnectionsWanted(false).catch(() => {})
     })
 
-    mainWindow.on('resized', () => {
-      if (mainWindow) mainWindowState.saveState(mainWindow)
-    })
+    mainWindow.on('resized', saveWindowState)
 
     mainWindow.on('unmaximize', () => {
-      if (mainWindow) mainWindowState.saveState(mainWindow)
+      saveWindowState()
       mainWindow?.webContents.send('window-unmaximized')
     })
 
-    mainWindow.on('move', () => {
-      if (mainWindow) mainWindowState.saveState(mainWindow)
-    })
+    mainWindow.on('move', saveWindowState)
 
     mainWindow.on('session-end', async () => {
       triggerSysProxy(false, false)

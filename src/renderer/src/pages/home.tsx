@@ -4,7 +4,7 @@ import { useAppConfig } from '@renderer/hooks/use-app-config'
 import { useControledMihomoConfig } from '@renderer/hooks/use-controled-mihomo-config'
 import { useProfileConfig } from '@renderer/hooks/use-profile-config'
 import { useGroups } from '@renderer/hooks/use-groups'
-import { triggerSysProxy, updateTrayIcon, mihomoHotReloadConfig } from '@renderer/utils/ipc'
+import { setConnectionEnabled } from '@renderer/utils/connection'
 import { useTranslation } from 'react-i18next'
 import { memo, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
@@ -79,14 +79,33 @@ const ConnectedTimer = memo(({ active }: { active: boolean }) => {
 })
 ConnectedTimer.displayName = 'ConnectedTimer'
 
+// Traffic ticks every second; subscribing here keeps them from re-rendering the whole page
+const TrafficTotals = memo(() => {
+  const upTotal = useTrafficStore((s) => s.traffic.upTotal)
+  const downTotal = useTrafficStore((s) => s.traffic.downTotal)
+  return (
+    <>
+      <div className="flex items-center gap-1.5 text-sm text-muted-foreground">
+        <ArrowUp className="size-3.5 text-stroke-power-on" />
+        <span>{calcTraffic(upTotal)}</span>
+      </div>
+      <div className="h-3 w-px bg-stroke" />
+      <div className="flex items-center gap-1.5 text-sm text-muted-foreground">
+        <ArrowDown className="size-3.5 text-stroke-power-on" />
+        <span>{calcTraffic(downTotal)}</span>
+      </div>
+    </>
+  )
+})
+TrafficTotals.displayName = 'TrafficTotals'
+
 const Home: React.FC = () => {
   const { t } = useTranslation()
   const { appConfig, patchAppConfig } = useAppConfig()
   const {
     mainSwitchMode = 'tun',
     sysProxy,
-    proxyMode = false,
-    onlyActiveDevice = false
+    proxyMode = false
   } = appConfig || {}
   const { enable: writeSysProxy = true, mode } = sysProxy || {}
   const { controledMihomoConfig, patchControledMihomoConfig } = useControledMihomoConfig()
@@ -114,8 +133,6 @@ const Home: React.FC = () => {
     setEditingItem(newProfile)
     setShowEditModal(true)
   }
-
-  const trafficInfo = useTrafficStore((s) => s.traffic)
 
   const [loading, setLoading] = useState(false)
   const [loadingDirection, setLoadingDirection] = useState<'connecting' | 'disconnecting'>(
@@ -231,37 +248,12 @@ const Home: React.FC = () => {
     setLoading(true)
     setLoadingDirection(enable ? 'connecting' : 'disconnecting')
     try {
-      if (enable) {
-        if (mainSwitchMode === 'tun') {
-          await patchControledMihomoConfig({ tun: { enable: true }, dns: { enable: true } })
-          await mihomoHotReloadConfig()
-        } else {
-          if (writeSysProxy && mode == 'manual' && sysProxyDisabled) return
-          await patchAppConfig({ proxyMode: true })
-          await mihomoHotReloadConfig()
-          if (writeSysProxy) {
-            await triggerSysProxy(true, onlyActiveDevice)
-          }
-        }
-      } else {
-        const tunWasEnabled = tun?.enable ?? false
-        const proxyModeWasEnabled = proxyMode
-        if (tunWasEnabled) {
-          await patchControledMihomoConfig({ tun: { enable: false } })
-        }
-        if (proxyModeWasEnabled) {
-          if (writeSysProxy) {
-            await triggerSysProxy(false, onlyActiveDevice)
-          }
-          await patchAppConfig({ proxyMode: false })
-        }
-        if (tunWasEnabled || proxyModeWasEnabled) {
-          await mihomoHotReloadConfig()
-        }
-      }
-      window.electron.ipcRenderer.send('updateFloatingWindow')
-      window.electron.ipcRenderer.send('updateTrayMenu')
-      await updateTrayIcon()
+      await setConnectionEnabled(enable, {
+        appConfig,
+        controledMihomoConfig,
+        patchAppConfig,
+        patchControledMihomoConfig
+      })
     } catch (e) {
       toast.error(`${e}`)
     } finally {
@@ -474,15 +466,7 @@ const Home: React.FC = () => {
                 showConnectedTimer ? 'opacity-100 translate-y-0' : 'opacity-0 -translate-y-1'
               }`}
             >
-              <div className="flex items-center gap-1.5 text-sm text-muted-foreground">
-                <ArrowUp className="size-3.5 text-stroke-power-on" />
-                <span>{calcTraffic(trafficInfo.upTotal)}</span>
-              </div>
-              <div className="h-3 w-px bg-stroke" />
-              <div className="flex items-center gap-1.5 text-sm text-muted-foreground">
-                <ArrowDown className="size-3.5 text-stroke-power-on" />
-                <span>{calcTraffic(trafficInfo.downTotal)}</span>
-              </div>
+              <TrafficTotals />
             </div>
           </div>
 
